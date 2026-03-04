@@ -109,10 +109,12 @@ static int g_hook_reload_installed = 0;
 static void* g_orig_bootstrap_init = NULL;
 static void* g_orig_bootstrap_reload = NULL;
 static DWORD g_last_register_log_ms = 0;
+static DWORD g_last_hotkey_fail_log_ms = 0;
 
-static int g_ime_seq = 0;
 static char g_ime_payload[MAX_PAYLOAD];
 static int g_ime_payload_len = 0;
+static char g_item_use_payload[256];
+static int g_item_use_payload_len = 0;
 
 static void log_line(const char* line);
 static int install_hook_minhook(void);
@@ -194,6 +196,76 @@ static int lua_return_ok(void* L, int ok) {
     lua_push_nil(L);
   }
   return 1;
+}
+
+typedef struct {
+  DWORD pid;
+  HWND hwnd;
+} EnumWindowCtx;
+
+static BOOL CALLBACK enum_windows_for_process(HWND hwnd, LPARAM lparam) {
+  EnumWindowCtx* ctx = (EnumWindowCtx*)lparam;
+  DWORD pid = 0;
+  char cls[128];
+  if (!ctx) return FALSE;
+  GetWindowThreadProcessId(hwnd, &pid);
+  if (pid != ctx->pid) return TRUE;
+  if (!IsWindowVisible(hwnd)) return TRUE;
+  if (GetWindow(hwnd, GW_OWNER) != NULL) return TRUE;
+
+  cls[0] = '\0';
+  GetClassNameA(hwnd, cls, sizeof(cls) - 1);
+  cls[sizeof(cls) - 1] = '\0';
+  if (_strnicmp(cls, "GxWindowClass", 13) == 0) {
+    ctx->hwnd = hwnd;
+    return FALSE;
+  }
+  if (!ctx->hwnd) {
+    ctx->hwnd = hwnd;
+  }
+  return TRUE;
+}
+
+static HWND find_wow_window(void) {
+  EnumWindowCtx ctx;
+  memset(&ctx, 0, sizeof(ctx));
+  ctx.pid = GetCurrentProcessId();
+  EnumWindows(enum_windows_for_process, (LPARAM)&ctx);
+  return ctx.hwnd;
+}
+
+static int trigger_hotkey_vk(int vk) {
+  INPUT in[2];
+  UINT sent;
+  UINT scan;
+  HWND hwnd;
+  LPARAM down_lp;
+  LPARAM up_lp;
+  if (vk <= 0 || vk > 255) return 0;
+
+  scan = MapVirtualKeyA((UINT)vk, MAPVK_VK_TO_VSC);
+  hwnd = find_wow_window();
+  down_lp = 1 | (((LPARAM)scan) << 16);
+  up_lp = down_lp | (1L << 30) | (1L << 31);
+
+  if (hwnd) {
+    BOOL down_ok = PostMessageA(hwnd, WM_KEYDOWN, (WPARAM)vk, down_lp);
+    BOOL up_ok = PostMessageA(hwnd, WM_KEYUP, (WPARAM)vk, up_lp);
+    if (down_ok && up_ok) {
+      return 1;
+    }
+  }
+
+  memset(in, 0, sizeof(in));
+  in[0].type = INPUT_KEYBOARD;
+  in[0].ki.wVk = (WORD)vk;
+  in[0].ki.wScan = (WORD)scan;
+  in[1].type = INPUT_KEYBOARD;
+  in[1].ki.wVk = (WORD)vk;
+  in[1].ki.wScan = (WORD)scan;
+  in[1].ki.dwFlags = KEYEVENTF_KEYUP;
+  sent = SendInput(2, in, sizeof(INPUT));
+  return sent == 2 ? 1 : 0;
 }
 
 static void log_line(const char* line) {
@@ -1546,13 +1618,20 @@ static void handle_packet_locked(const char* packet, int packet_len, const struc
   const char* hello_ack = "{\"type\":\"hello_ack\",\"proto\":1,\"server\":\"pipboy-bridge\",\"tick_hz\":10}";
   char discover_ack[128];
   char ime_ack[128];
+  char item_use_ack[160];
   char ime_json[MAX_PAYLOAD];
+  char item_use_json[192];
   char text_b64[MAX_PAYLOAD];
   int discover_len;
   int ime_len;
+  int item_use_len;
   int ime_ok = 0;
+  int item_use_ok = 0;
   int seq = 0;
   int submit = 0;
+  int bag = -1;
+  int slot = -1;
+  int item_id = 0;
   if (!packet || packet_len <= 0 || !from) return;
 
   if (strstr(packet, "\"type\":\"hello\"")) {
@@ -1600,9 +1679,6 @@ static void handle_packet_locked(const char* packet, int packet_len, const struc
       memcpy(g_ime_payload, ime_json, (size_t)ime_len);
       g_ime_payload[ime_len] = '\0';
       g_ime_payload_len = ime_len;
-      if (seq > 0) {
-        g_ime_seq = seq;
-      }
       ime_ok = 1;
     } else {
       ime_ok = 0;
@@ -1617,6 +1693,54 @@ static void handle_packet_locked(const char* packet, int packet_len, const struc
     );
     ime_ack[sizeof(ime_ack) - 1] = '\0';
     send_json_to_locked(from, ime_ack, (int)strlen(ime_ack));
+    return;
+  }
+
+  if (strstr(packet, "\"type\":\"item_use\"")) {
+    (void)json_get_int(packet, "seq", &seq);
+    if (!json_get_int(packet, "bag", &bag) || !json_get_int(packet, "slot", &slot)) {
+      return;
+    }
+    (void)json_get_int(packet, "item_id", &item_id);
+    if (bag < 0 || bag > 11 || slot <= 0 || slot > 200) {
+      return;
+    }
+
+    item_use_len = _snprintf(
+      item_use_json,
+      sizeof(item_use_json) - 1,
+      "{\"type\":\"item_use\",\"seq\":%d,\"bag\":%d,\"slot\":%d,\"item_id\":%d}",
+      seq,
+      bag,
+      slot,
+      item_id
+    );
+    if (item_use_len < 0) {
+      return;
+    }
+    if (item_use_len > (int)sizeof(item_use_json) - 1) {
+      item_use_len = (int)sizeof(item_use_json) - 1;
+    }
+    item_use_json[item_use_len] = '\0';
+
+    if (item_use_len > 0 && item_use_len < (int)sizeof(g_item_use_payload)) {
+      memcpy(g_item_use_payload, item_use_json, (size_t)item_use_len);
+      g_item_use_payload[item_use_len] = '\0';
+      g_item_use_payload_len = item_use_len;
+      item_use_ok = 1;
+    }
+
+    _snprintf(
+      item_use_ack,
+      sizeof(item_use_ack) - 1,
+      "{\"type\":\"item_use_ack\",\"seq\":%d,\"ok\":%d,\"bag\":%d,\"slot\":%d}",
+      seq,
+      item_use_ok ? 1 : 0,
+      bag,
+      slot
+    );
+    item_use_ack[sizeof(item_use_ack) - 1] = '\0';
+    send_json_to_locked(from, item_use_ack, (int)strlen(item_use_ack));
   }
 }
 
@@ -1917,6 +2041,23 @@ static int __fastcall pb_lua_publish_overlay(void* L, void* edx_unused) {
   return lua_return_ok(L, ok);
 }
 
+static int __fastcall pb_lua_trigger_hotkey(void* L, void* edx_unused) {
+  int vk = VK_F8;
+  int ok;
+  DWORD now = GetTickCount();
+  char msg[192];
+  (void)L;
+  (void)edx_unused;
+  ok = trigger_hotkey_vk(vk);
+  if (!ok && (now - g_last_hotkey_fail_log_ms) > 1500) {
+    g_last_hotkey_fail_log_ms = now;
+    _snprintf(msg, sizeof(msg) - 1, "PipBoy_NativeTriggerHotkey failed vk=%d gle=%lu", vk, (unsigned long)GetLastError());
+    msg[sizeof(msg) - 1] = '\0';
+    log_line(msg);
+  }
+  return lua_return_ok(L, ok);
+}
+
 static int __fastcall pb_lua_poll_ime(void* L, void* edx_unused) {
   char local_payload[MAX_PAYLOAD];
   int local_len = 0;
@@ -1929,6 +2070,29 @@ static int __fastcall pb_lua_poll_ime(void* L, void* edx_unused) {
     local_payload[local_len] = '\0';
     g_ime_payload_len = 0;
     g_ime_payload[0] = '\0';
+  }
+  unlock_state();
+
+  if (local_len > 0) {
+    lua_push_string(L, local_payload);
+  } else {
+    lua_push_nil(L);
+  }
+  return 1;
+}
+
+static int __fastcall pb_lua_poll_item_use(void* L, void* edx_unused) {
+  char local_payload[256];
+  int local_len = 0;
+  (void)edx_unused;
+
+  lock_state();
+  if (g_item_use_payload_len > 0 && g_item_use_payload_len < (int)sizeof(local_payload)) {
+    local_len = g_item_use_payload_len;
+    memcpy(local_payload, g_item_use_payload, (size_t)local_len);
+    local_payload[local_len] = '\0';
+    g_item_use_payload_len = 0;
+    g_item_use_payload[0] = '\0';
   }
   unlock_state();
 
@@ -1957,7 +2121,9 @@ static void register_lua_functions(void) {
   register_fn("PipBoy_NativeInit", (void*)&pb_lua_init);
   register_fn("PipBoy_NativePublish", (void*)&pb_lua_publish);
   register_fn("PipBoy_NativePublishOverlay", (void*)&pb_lua_publish_overlay);
+  register_fn("PipBoy_NativeTriggerHotkey", (void*)&pb_lua_trigger_hotkey);
   register_fn("PipBoy_NativePollIme", (void*)&pb_lua_poll_ime);
+  register_fn("PipBoy_NativePollItemUse", (void*)&pb_lua_poll_item_use);
   register_fn("PipBoy_NativeShutdown", (void*)&pb_lua_shutdown);
   if (!g_lua_registered || (now - g_last_register_log_ms) > 5000) {
     log_line("registered Lua functions: PipBoy_Native*");
