@@ -11,6 +11,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#include <float.h>
+#include <math.h>
 
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #define STBI_MSC_SECURE_CRT
@@ -29,7 +31,12 @@
 #define MAX_MPQ_READ (8 * 1024 * 1024)
 #define MAX_WORLD_ZONES 1024
 #define MAX_ASSET_JOBS 128
-#define PIPBOY_BUILD_TAG "mpq-asset-async-20260304b"
+#define RESOURCE_SCAN_EMIT_LIMIT 5
+#define MINIMAP_VOTE_BUCKETS 32
+#define MINIMAP_VOTE_WINDOW_MS 400
+#define MINIMAP_KEY_REANNOUNCE_MS 3000
+#define MINIMAP_STATE_EMIT_MS 50
+#define PIPBOY_BUILD_TAG "minimap-state-v1-20260308a"
 
 #define WOW_ADDR_BOOTSTRAP_INIT      0x00490250
 #define WOW_ADDR_BOOTSTRAP_RELOAD    0x004908C0
@@ -41,12 +48,41 @@
 #define WOW_ADDR_LUA_PUSHNIL         0x006F37F0
 #define WOW_ADDR_LUA_PUSHSTRING      0x006F3890
 #define WOW_ADDR_LUA_ERROR           0x006F4940
+#define WOW_ADDR_OBJECT_MANAGER      0x00B41414
+#define WOW_ADDR_MINIMAP_CENTER_X    0x00CEAA7C
+#define WOW_ADDR_MINIMAP_CENTER_Y    0x00CEAA80
+#define WOW_ADDR_MINIMAP_BUILD_PATH  0x006DA7B0
+
+#define WOW_OM_FIRST_OBJECT_OFFSET   0xAC
+
+#define WOW_OBJ_DESC_PTR_OFFSET      0x08
+#define WOW_OBJ_TYPE_OFFSET          0x14
+#define WOW_OBJ_NEXT_OFFSET          0x3C
+
+#define WOW_TYPE_GAMEOBJECT          5
+
+/* UpdateField indices in descriptor array (1.12 layout) */
+#define WOW_DESC_OBJECT_ENTRY_IDX        0x03
+#define WOW_DESC_GAMEOBJECT_POS_X_IDX    0x0F
+#define WOW_DESC_GAMEOBJECT_POS_Y_IDX    0x10
+#define WOW_DESC_GAMEOBJECT_POS_Z_IDX    0x11
+#define WOW_DESC_GAMEOBJECT_FACING_IDX   0x12
+#define WOW_DESC_GAMEOBJECT_TYPE_IDX     0x15
 
 typedef struct {
   struct sockaddr_in addr;
   DWORD last_seen_ms;
   int active;
 } Client;
+
+typedef struct {
+  uint32_t entry;
+  uint8_t kind; /* 1=herb, 2=mine */
+  uint16_t skill;
+  const char* name;
+} GoResourceInfo;
+
+#include "go_resource_map.generated.h"
 
 typedef void (__fastcall *wow_register_lua_cfunc_t)(const char* name, void* fn);
 typedef void (__cdecl *wow_bootstrap_init_t)(void);
@@ -58,6 +94,7 @@ typedef const char* (__fastcall *wow_lua_tostring_t)(void* L, int idx);
 typedef void (__fastcall *wow_lua_pushnil_t)(void* L);
 typedef void (__fastcall *wow_lua_pushstring_t)(void* L, const char* s);
 typedef void (__cdecl *wow_lua_error_t)(void* L, const char* usage);
+typedef void (__fastcall *wow_minimap_build_path_t)(void* chunk_xy, char* out_path, int out_cap);
 
 static volatile LONG g_running = 0;
 static HANDLE g_worker = NULL;
@@ -77,6 +114,9 @@ static int g_bind_port = 38442;
 static int g_enabled = 1;
 static DWORD g_last_prune_ms = 0;
 static int g_asset_port = ASSET_TCP_PORT_DEFAULT;
+static DWORD g_last_obj_scan_ms = 0;
+static DWORD g_last_obj_scan_log_ms = 0;
+static DWORD g_last_minimap_asset_log_ms = 0;
 
 typedef struct {
   SOCKET sock;
@@ -106,10 +146,36 @@ static volatile LONG g_asset_worker_running = 0;
 static int g_lua_registered = 0;
 static int g_hook_installed = 0;
 static int g_hook_reload_installed = 0;
+static int g_hook_minimap_installed = 0;
 static void* g_orig_bootstrap_init = NULL;
 static void* g_orig_bootstrap_reload = NULL;
+static void* g_orig_minimap_build_path = NULL;
 static DWORD g_last_register_log_ms = 0;
 static DWORD g_last_hotkey_fail_log_ms = 0;
+static DWORD g_last_minimap_emit_ms = 0;
+static DWORD g_last_minimap_log_ms = 0;
+static DWORD g_last_minimap_state_emit_ms = 0;
+static DWORD g_last_minimap_state_log_ms = 0;
+
+static volatile LONG g_minimap_key_seq = 0;
+static volatile LONG g_minimap_key_dirty = 0;
+static DWORD g_minimap_key_ts = 0;
+static char g_minimap_zone[64];
+static char g_minimap_tile[64];
+static char g_minimap_asset[128];
+static char g_minimap_src[256];
+
+typedef struct {
+  int used;
+  char zone[64];
+  int tx;
+  int ty;
+  int hits;
+  DWORD last_ms;
+  char src[256];
+} MinimapTileVote;
+
+static MinimapTileVote g_minimap_votes[MINIMAP_VOTE_BUCKETS];
 
 static char g_ime_payload[MAX_PAYLOAD];
 static int g_ime_payload_len = 0;
@@ -119,8 +185,11 @@ static int g_item_use_payload_len = 0;
 static void log_line(const char* line);
 static int install_hook_minhook(void);
 static void uninstall_hook_minhook(void);
+static void process_minimap_key_broadcast(DWORD now_ms);
+static void process_minimap_state_broadcast(DWORD now_ms);
 static void __cdecl hook_bootstrap_init(void);
 static void __cdecl hook_bootstrap_reload(void);
+static int install_minimap_chunk_hook(void);
 static void register_lua_functions(void);
 static void process_asset_tcp_locked(void);
 static int open_mpq_archive_locked(void);
@@ -128,10 +197,531 @@ static int open_mpq_icons_archive_locked(void);
 static void close_mpq_archive_locked(void);
 static int read_mpq_file_locked(const char* mpq_path, unsigned char** out_buf, size_t* out_size);
 static int read_mpq_icon_file_locked(const char* mpq_path, unsigned char** out_buf, size_t* out_size);
+static int handle_asset_get_req_ui_textures(SOCKET s, const char* rel_path);
+static int handle_asset_get_req_minimap_tiles(SOCKET s, const char* rel_path);
 static int enqueue_asset_job_locked(int slot, uint32_t generation, const char* line);
 static int dequeue_asset_job_locked(AssetJob* out_job);
 static void clear_asset_jobs_locked(void);
 static DWORD WINAPI asset_worker_thread(LPVOID unused);
+static void process_gameobject_scan(DWORD now_ms);
+static int json_str_append(char* out, size_t cap, size_t* used, const char* s);
+static int json_raw_append(char* out, size_t cap, size_t* used, const char* s);
+static const GoResourceInfo* find_go_resource_info(uint32_t entry);
+
+static int safe_read_u32(uintptr_t addr, uint32_t* out) {
+  if (!addr || !out) return 0;
+  if (IsBadReadPtr((const void*)addr, sizeof(uint32_t))) return 0;
+  *out = *(const volatile uint32_t*)addr;
+  return 1;
+}
+
+static int safe_read_ptr(uintptr_t addr, uintptr_t* out) {
+  uint32_t v = 0;
+  if (!safe_read_u32(addr, &v)) return 0;
+  *out = (uintptr_t)v;
+  return 1;
+}
+
+static int safe_read_f32(uintptr_t addr, float* out) {
+  if (!addr || !out) return 0;
+  if (IsBadReadPtr((const void*)addr, sizeof(float))) return 0;
+  *out = *(const volatile float*)addr;
+  return 1;
+}
+
+static const GoResourceInfo* find_go_resource_info(uint32_t entry) {
+  int lo = 0;
+  int hi = kGoResourceMapCount - 1;
+  while (lo <= hi) {
+    int mid = lo + (hi - lo) / 2;
+    uint32_t cur = kGoResourceMap[mid].entry;
+    if (cur == entry) {
+      return &kGoResourceMap[mid];
+    }
+    if (cur < entry) {
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return NULL;
+}
+
+static int has_active_clients_locked(void) {
+  int i;
+  for (i = 0; i < MAX_CLIENTS; ++i) {
+    if (g_clients[i].active) return 1;
+  }
+  return 0;
+}
+
+static const char* find_substr_icase(const char* haystack, const char* needle) {
+  size_t nlen;
+  const char* p;
+  if (!haystack || !needle) return NULL;
+  nlen = strlen(needle);
+  if (nlen == 0) return haystack;
+  for (p = haystack; *p; ++p) {
+    if (_strnicmp(p, needle, nlen) == 0) return p;
+  }
+  return NULL;
+}
+
+static int normalize_minimap_key_from_path(
+  const char* path,
+  char* out_zone,
+  size_t out_zone_cap,
+  char* out_tile,
+  size_t out_tile_cap,
+  char* out_asset,
+  size_t out_asset_cap
+) {
+  char tmp[MAX_PATH_BUF];
+  char base[MAX_PATH_BUF];
+  const char* p = NULL;
+  const char* zone = NULL;
+  const char* file = NULL;
+  const char* last_slash = NULL;
+  const char* dot = NULL;
+  const char* under = NULL;
+  size_t i;
+  size_t zlen;
+  size_t flen;
+  size_t tlen;
+
+  if (!path || !path[0] || !out_zone || !out_tile || !out_asset) return 0;
+  memset(tmp, 0, sizeof(tmp));
+  memset(base, 0, sizeof(base));
+  _snprintf(tmp, sizeof(tmp) - 1, "%s", path);
+  tmp[sizeof(tmp) - 1] = '\0';
+
+  for (i = 0; tmp[i]; ++i) {
+    if (tmp[i] == '/') tmp[i] = '\\';
+  }
+
+  p = find_substr_icase(tmp, "Textures\\Minimap\\");
+  if (p) {
+    p += strlen("Textures\\Minimap\\");
+    zone = p;
+    file = strchr(p, '\\');
+    if (!file || file == zone || !file[1]) return 0;
+    zlen = (size_t)(file - zone);
+    if (zlen + 1 > out_zone_cap) return 0;
+    memcpy(out_zone, zone, zlen);
+    out_zone[zlen] = '\0';
+    file += 1;
+  } else {
+    last_slash = strrchr(tmp, '\\');
+    file = last_slash ? (last_slash + 1) : tmp;
+    if (!file[0]) return 0;
+    under = strchr(file, '_');
+    if (!under || under == file || !under[1]) return 0;
+    zlen = (size_t)(under - file);
+    if (zlen + 1 > out_zone_cap) return 0;
+    memcpy(out_zone, file, zlen);
+    out_zone[zlen] = '\0';
+    file = under + 1;
+  }
+
+  _snprintf(base, sizeof(base) - 1, "%s", file);
+  base[sizeof(base) - 1] = '\0';
+  dot = strrchr(base, '.');
+  if (dot) {
+    flen = (size_t)(dot - base);
+    if (flen == 0 || flen >= sizeof(base)) return 0;
+    base[flen] = '\0';
+  }
+
+  tlen = strlen(base);
+  if (tlen == 0 || tlen + 1 > out_tile_cap) return 0;
+  for (i = 0; i < tlen; ++i) {
+    unsigned char c = (unsigned char)base[i];
+    if (!(isalnum(c) || c == '_')) return 0;
+  }
+  _snprintf(out_tile, out_tile_cap - 1, "%s", base);
+  out_tile[out_tile_cap - 1] = '\0';
+
+  _snprintf(out_asset, out_asset_cap - 1, "%s_%s.png", out_zone, out_tile);
+  out_asset[out_asset_cap - 1] = '\0';
+  return 1;
+}
+
+static int parse_map_tile_indices(const char* tile, int* out_x, int* out_y) {
+  long x, y;
+  char* end = NULL;
+  if (!tile || !out_x || !out_y) return 0;
+  if (_strnicmp(tile, "map", 3) != 0) return 0;
+  x = strtol(tile + 3, &end, 10);
+  if (!end || *end != '_') return 0;
+  y = strtol(end + 1, &end, 10);
+  if (!end || *end != '\0') return 0;
+  *out_x = (int)x;
+  *out_y = (int)y;
+  return 1;
+}
+
+static int read_minimap_center_xy(float* out_x, float* out_y) {
+  float x = 0.0f;
+  float y = 0.0f;
+  if (!out_x || !out_y) return 0;
+  if (!safe_read_f32((uintptr_t)WOW_ADDR_MINIMAP_CENTER_X, &x)) return 0;
+  if (!safe_read_f32((uintptr_t)WOW_ADDR_MINIMAP_CENTER_Y, &y)) return 0;
+  if (!_finite(x) || !_finite(y)) return 0;
+  *out_x = x;
+  *out_y = y;
+  return 1;
+}
+
+static void world_to_minimap_tile(float wx, float wy, int* out_tx, int* out_ty) {
+  double raw_x;
+  double raw_y;
+  if (!out_tx || !out_ty) return;
+  raw_x = (17066.666 - (double)wy) / 533.3333;
+  raw_y = (17066.666 - (double)wx) / 533.3333;
+  *out_tx = (int)floor(raw_x);
+  *out_ty = (int)floor(raw_y);
+}
+
+static void publish_minimap_key(
+  const char* zone,
+  const char* tile,
+  const char* asset,
+  const char* src,
+  DWORD now
+) {
+  if (!zone || !tile || !asset || !src) return;
+  if (_stricmp(asset, g_minimap_asset) == 0) return;
+  InterlockedIncrement(&g_minimap_key_seq);
+  _snprintf(g_minimap_zone, sizeof(g_minimap_zone) - 1, "%s", zone);
+  g_minimap_zone[sizeof(g_minimap_zone) - 1] = '\0';
+  _snprintf(g_minimap_tile, sizeof(g_minimap_tile) - 1, "%s", tile);
+  g_minimap_tile[sizeof(g_minimap_tile) - 1] = '\0';
+  _snprintf(g_minimap_asset, sizeof(g_minimap_asset) - 1, "%s", asset);
+  g_minimap_asset[sizeof(g_minimap_asset) - 1] = '\0';
+  _snprintf(g_minimap_src, sizeof(g_minimap_src) - 1, "%s", src);
+  g_minimap_src[sizeof(g_minimap_src) - 1] = '\0';
+  g_minimap_key_ts = now;
+  InterlockedIncrement(&g_minimap_key_seq);
+  InterlockedExchange(&g_minimap_key_dirty, 1);
+}
+
+static void update_minimap_key_from_path(const char* path) {
+  char zone[64];
+  char tile[64];
+  char asset[128];
+  char best_tile[64];
+  char best_asset[128];
+  int tx = 0;
+  int ty = 0;
+  int cur_tx = 0;
+  int cur_ty = 0;
+  int has_cur = 0;
+  int i;
+  int idx = -1;
+  int free_idx = -1;
+  int oldest_idx = -1;
+  int best_idx = -1;
+  int best_hits = -1;
+  int best_dist_cur = 0x7FFFFFFF;
+  int best_dist_center = 0x7FFFFFFF;
+  DWORD best_ms = 0;
+  float center_x = 0.0f;
+  float center_y = 0.0f;
+  int center_tx = 0;
+  int center_ty = 0;
+  int has_center = 0;
+  DWORD now;
+  if (!normalize_minimap_key_from_path(path, zone, sizeof(zone), tile, sizeof(tile), asset, sizeof(asset))) {
+    return;
+  }
+  now = GetTickCount();
+  if (!parse_map_tile_indices(tile, &tx, &ty)) {
+    publish_minimap_key(zone, tile, asset, path, now);
+    return;
+  }
+  has_cur = parse_map_tile_indices(g_minimap_tile, &cur_tx, &cur_ty);
+  if (read_minimap_center_xy(&center_x, &center_y)) {
+    world_to_minimap_tile(center_x, center_y, &center_tx, &center_ty);
+    has_center = 1;
+  }
+
+  for (i = 0; i < MINIMAP_VOTE_BUCKETS; ++i) {
+    MinimapTileVote* v = &g_minimap_votes[i];
+    if (!v->used) {
+      if (free_idx < 0) free_idx = i;
+      continue;
+    }
+    if ((DWORD)(now - v->last_ms) > MINIMAP_VOTE_WINDOW_MS) {
+      memset(v, 0, sizeof(*v));
+      if (free_idx < 0) free_idx = i;
+      continue;
+    }
+    if (_stricmp(v->zone, zone) == 0 && v->tx == tx && v->ty == ty) {
+      idx = i;
+    }
+    if (oldest_idx < 0 || v->last_ms < g_minimap_votes[oldest_idx].last_ms) {
+      oldest_idx = i;
+    }
+  }
+
+  if (idx < 0) {
+    idx = (free_idx >= 0) ? free_idx : oldest_idx;
+    if (idx < 0) return;
+    memset(&g_minimap_votes[idx], 0, sizeof(g_minimap_votes[idx]));
+    g_minimap_votes[idx].used = 1;
+    _snprintf(g_minimap_votes[idx].zone, sizeof(g_minimap_votes[idx].zone) - 1, "%s", zone);
+    g_minimap_votes[idx].zone[sizeof(g_minimap_votes[idx].zone) - 1] = '\0';
+    g_minimap_votes[idx].tx = tx;
+    g_minimap_votes[idx].ty = ty;
+  }
+  if (g_minimap_votes[idx].hits < 1000) g_minimap_votes[idx].hits += 1;
+  g_minimap_votes[idx].last_ms = now;
+  _snprintf(g_minimap_votes[idx].src, sizeof(g_minimap_votes[idx].src) - 1, "%s", path);
+  g_minimap_votes[idx].src[sizeof(g_minimap_votes[idx].src) - 1] = '\0';
+
+  for (i = 0; i < MINIMAP_VOTE_BUCKETS; ++i) {
+    MinimapTileVote* v = &g_minimap_votes[i];
+    int dist_cur = 0x7FFFFFFF;
+    int dist_center = 0x7FFFFFFF;
+    int better = 0;
+    if (!v->used) continue;
+    if (has_cur && _stricmp(v->zone, g_minimap_zone) == 0) {
+      dist_cur = abs(v->tx - cur_tx) + abs(v->ty - cur_ty);
+    }
+    if (has_center) {
+      dist_center = abs(v->tx - center_tx) + abs(v->ty - center_ty);
+    }
+    if (best_idx < 0) {
+      better = 1;
+    } else if (dist_center < best_dist_center) {
+      better = 1;
+    } else if (dist_center == best_dist_center && v->hits > best_hits) {
+      better = 1;
+    } else if (dist_center == best_dist_center && v->hits == best_hits && dist_cur < best_dist_cur) {
+      better = 1;
+    } else if (dist_center == best_dist_center && v->hits == best_hits && dist_cur == best_dist_cur && v->last_ms > best_ms) {
+      better = 1;
+    }
+    if (better) {
+      best_idx = i;
+      best_hits = v->hits;
+      best_dist_cur = dist_cur;
+      best_dist_center = dist_center;
+      best_ms = v->last_ms;
+    }
+  }
+
+  if (best_idx < 0) return;
+  _snprintf(best_tile, sizeof(best_tile) - 1, "map%d_%d", g_minimap_votes[best_idx].tx, g_minimap_votes[best_idx].ty);
+  best_tile[sizeof(best_tile) - 1] = '\0';
+  _snprintf(best_asset, sizeof(best_asset) - 1, "%s_%s.png", g_minimap_votes[best_idx].zone, best_tile);
+  best_asset[sizeof(best_asset) - 1] = '\0';
+  publish_minimap_key(g_minimap_votes[best_idx].zone, best_tile, best_asset, g_minimap_votes[best_idx].src, now);
+}
+
+static void __fastcall hook_minimap_build_path(void* chunk_xy, char* out_path, int out_cap) {
+  wow_minimap_build_path_t original = (wow_minimap_build_path_t)g_orig_minimap_build_path;
+  (void)chunk_xy;
+  if (original) {
+    original(chunk_xy, out_path, out_cap);
+  }
+  if (!out_path || out_cap <= 0 || out_path[0] == '\0') return;
+  if (!find_substr_icase(out_path, "textures\\minimap\\")) return;
+  update_minimap_key_from_path(out_path);
+}
+
+typedef struct {
+  uint32_t entry;
+  uint32_t go_type;
+  float x;
+  float y;
+  float z;
+  float facing;
+  float dist2;
+  const GoResourceInfo* resource;
+} ResourceScanNode;
+
+static void insert_nearest_resource_node(ResourceScanNode* nodes, int* count, const ResourceScanNode* in) {
+  int n;
+  int i;
+  if (!nodes || !count || !in) return;
+  n = *count;
+  if (n < RESOURCE_SCAN_EMIT_LIMIT) {
+    nodes[n] = *in;
+    ++n;
+  } else if (in->dist2 >= nodes[n - 1].dist2) {
+    return;
+  } else {
+    nodes[n - 1] = *in;
+  }
+
+  for (i = n - 1; i > 0; --i) {
+    if (nodes[i].dist2 >= nodes[i - 1].dist2) break;
+    {
+      ResourceScanNode tmp = nodes[i - 1];
+      nodes[i - 1] = nodes[i];
+      nodes[i] = tmp;
+    }
+  }
+  *count = n;
+}
+
+static int build_gameobject_scan_payload(char* out, size_t out_cap, int* out_count, int* out_scanned) {
+  uintptr_t om = 0;
+  uintptr_t cur = 0;
+  int iter = 0;
+  int count = 0;
+  int scanned = 0;
+  size_t used = 0;
+  int i = 0;
+  int have_center = 0;
+  float center_x = 0.0f;
+  float center_y = 0.0f;
+  ResourceScanNode nearest[RESOURCE_SCAN_EMIT_LIMIT];
+  memset(nearest, 0, sizeof(nearest));
+
+  if (!out || out_cap < 128) return 0;
+  out[0] = '\0';
+  if (out_count) *out_count = 0;
+  if (out_scanned) *out_scanned = 0;
+
+  if (!safe_read_ptr((uintptr_t)WOW_ADDR_OBJECT_MANAGER, &om) || !om) return 0;
+  if (!safe_read_ptr(om + WOW_OM_FIRST_OBJECT_OFFSET, &cur) || !cur) return 0;
+  if (safe_read_f32((uintptr_t)WOW_ADDR_MINIMAP_CENTER_X, &center_x) &&
+      safe_read_f32((uintptr_t)WOW_ADDR_MINIMAP_CENTER_Y, &center_y) &&
+      _finite(center_x) && _finite(center_y)) {
+    have_center = 1;
+  }
+
+  while (cur && iter < 8192) {
+    uint32_t obj_type = 0;
+    uintptr_t next = 0;
+    ++iter;
+
+    if (!safe_read_u32(cur + WOW_OBJ_TYPE_OFFSET, &obj_type)) break;
+    if (!safe_read_ptr(cur + WOW_OBJ_NEXT_OFFSET, &next)) break;
+
+    if (obj_type == WOW_TYPE_GAMEOBJECT) {
+      uintptr_t desc = 0;
+      uint32_t entry = 0;
+      uint32_t go_type = 0;
+      float x = 0.0f, y = 0.0f, z = 0.0f, facing = 0.0f;
+      const GoResourceInfo* resource = NULL;
+      ++scanned;
+
+      if (safe_read_ptr(cur + WOW_OBJ_DESC_PTR_OFFSET, &desc) && desc) {
+        (void)safe_read_u32(desc + WOW_DESC_OBJECT_ENTRY_IDX * 4, &entry);
+        (void)safe_read_u32(desc + WOW_DESC_GAMEOBJECT_TYPE_IDX * 4, &go_type);
+        (void)safe_read_f32(desc + WOW_DESC_GAMEOBJECT_POS_X_IDX * 4, &x);
+        (void)safe_read_f32(desc + WOW_DESC_GAMEOBJECT_POS_Y_IDX * 4, &y);
+        (void)safe_read_f32(desc + WOW_DESC_GAMEOBJECT_POS_Z_IDX * 4, &z);
+        (void)safe_read_f32(desc + WOW_DESC_GAMEOBJECT_FACING_IDX * 4, &facing);
+      }
+
+      if (_finite(x) && _finite(y) && _finite(z) &&
+          x > -100000.0f && x < 100000.0f &&
+          y > -100000.0f && y < 100000.0f &&
+          z > -100000.0f && z < 100000.0f) {
+        resource = find_go_resource_info(entry);
+        if (resource) {
+          ResourceScanNode node;
+          float dx = 0.0f;
+          float dy = 0.0f;
+          float d2 = 0.0f;
+          memset(&node, 0, sizeof(node));
+          if (have_center) {
+            dx = x - center_x;
+            dy = y - center_y;
+            d2 = dx * dx + dy * dy;
+          } else {
+            d2 = (float)(count + 1);
+          }
+          node.entry = entry;
+          node.go_type = go_type;
+          node.x = x;
+          node.y = y;
+          node.z = z;
+          node.facing = facing;
+          node.dist2 = d2;
+          node.resource = resource;
+          insert_nearest_resource_node(nearest, &count, &node);
+        }
+      }
+    }
+
+    if (!next || next == cur) break;
+    cur = next;
+  }
+
+  if (!json_raw_append(out, out_cap, &used, "{\"type\":\"gobj_scan\",\"ts\":")) return 0;
+  {
+    char nbuf[32];
+    _snprintf(nbuf, sizeof(nbuf) - 1, "%lu", (unsigned long)GetTickCount());
+    nbuf[sizeof(nbuf) - 1] = '\0';
+    if (!json_raw_append(out, out_cap, &used, nbuf)) return 0;
+  }
+  if (have_center) {
+    char nbuf[128];
+    _snprintf(nbuf, sizeof(nbuf) - 1, ",\"player_wx\":%.3f,\"player_wy\":%.3f", (double)center_x, (double)center_y);
+    nbuf[sizeof(nbuf) - 1] = '\0';
+    if (!json_raw_append(out, out_cap, &used, nbuf)) return 0;
+  }
+  if (!json_raw_append(out, out_cap, &used, ",\"nodes\":[")) return 0;
+  for (i = 0; i < count; ++i) {
+    const ResourceScanNode* n = &nearest[i];
+    const char* kind = "resource";
+    char nbuf[160];
+    float dist = n->dist2 > 0.0f ? (float)sqrt((double)n->dist2) : 0.0f;
+    if (n->resource) {
+      if (n->resource->kind == 1) kind = "herb";
+      else if (n->resource->kind == 2) kind = "mine";
+    }
+
+    if (!json_raw_append(out, out_cap, &used, i == 0 ? "{" : ",{")) break;
+
+    _snprintf(nbuf, sizeof(nbuf) - 1, "\"entry\":%lu,\"go_type\":%lu",
+      (unsigned long)n->entry, (unsigned long)n->go_type);
+    nbuf[sizeof(nbuf) - 1] = '\0';
+    if (!json_raw_append(out, out_cap, &used, nbuf)) break;
+
+    _snprintf(nbuf, sizeof(nbuf) - 1, ",\"x\":%.3f,\"y\":%.3f,\"z\":%.3f,\"facing\":%.3f",
+      (double)n->x, (double)n->y, (double)n->z, (double)n->facing);
+    nbuf[sizeof(nbuf) - 1] = '\0';
+    if (!json_raw_append(out, out_cap, &used, nbuf)) break;
+
+    if (!json_raw_append(out, out_cap, &used, ",\"resource_kind\":\"")) break;
+    if (!json_raw_append(out, out_cap, &used, kind)) break;
+    if (!json_raw_append(out, out_cap, &used, "\"")) break;
+
+    if (n->resource) {
+      _snprintf(nbuf, sizeof(nbuf) - 1, ",\"resource_skill\":%u", (unsigned int)n->resource->skill);
+      nbuf[sizeof(nbuf) - 1] = '\0';
+      if (!json_raw_append(out, out_cap, &used, nbuf)) break;
+
+      if (!json_raw_append(out, out_cap, &used, ",\"resource_name\":\"")) break;
+      if (!json_str_append(out, out_cap, &used, n->resource->name ? n->resource->name : "")) break;
+      if (!json_raw_append(out, out_cap, &used, "\"")) break;
+    }
+
+    _snprintf(nbuf, sizeof(nbuf) - 1, ",\"dist_m\":%.2f", (double)dist);
+    nbuf[sizeof(nbuf) - 1] = '\0';
+    if (!json_raw_append(out, out_cap, &used, nbuf)) break;
+
+    if (!json_raw_append(out, out_cap, &used, "}")) break;
+  }
+
+  if (!json_raw_append(out, out_cap, &used, "],\"count\":")) return 0;
+  {
+    char nbuf[64];
+    _snprintf(nbuf, sizeof(nbuf) - 1, "%d,\"scanned\":%d}", count, scanned);
+    nbuf[sizeof(nbuf) - 1] = '\0';
+    if (!json_raw_append(out, out_cap, &used, nbuf)) return 0;
+  }
+
+  if (out_count) *out_count = count;
+  if (out_scanned) *out_scanned = scanned;
+  return (int)used;
+}
 
 static void lock_state(void) {
   if (InterlockedCompareExchange(&g_lock_ready, 1, 1) == 1) {
@@ -699,6 +1289,44 @@ static int list_worldmap_entries_from_listfile(
   return count;
 }
 
+static int split_minimap_rel(const char* rel_path, char* zone, size_t zone_cap, char* file, size_t file_cap) {
+  char tmp[MAX_PATH_BUF];
+  char* sep;
+  char* under;
+  size_t i;
+  size_t len;
+  if (!rel_path || !rel_path[0] || !zone || zone_cap < 2 || !file || file_cap < 2) return 0;
+  if (!safe_rel_path(rel_path)) return 0;
+
+  len = bounded_strlen(rel_path, sizeof(tmp) - 1);
+  if (len == 0 || len >= sizeof(tmp) - 1) return 0;
+  memcpy(tmp, rel_path, len);
+  tmp[len] = '\0';
+  for (i = 0; i < len; ++i) {
+    if (tmp[i] == '/') tmp[i] = '\\';
+  }
+
+  sep = strchr(tmp, '\\');
+  if (sep && sep != tmp && sep[1]) {
+    *sep = '\0';
+    _snprintf(zone, zone_cap - 1, "%s", tmp);
+    zone[zone_cap - 1] = '\0';
+    _snprintf(file, file_cap - 1, "%s", sep + 1);
+    file[file_cap - 1] = '\0';
+    return (zone[0] && file[0]) ? 1 : 0;
+  }
+
+  /* Fallback format: Azeroth_map31_57(.png|.blp) */
+  under = strchr(tmp, '_');
+  if (!under || under == tmp || !under[1]) return 0;
+  *under = '\0';
+  _snprintf(zone, zone_cap - 1, "%s", tmp);
+  zone[zone_cap - 1] = '\0';
+  _snprintf(file, file_cap - 1, "%s", under + 1);
+  file[file_cap - 1] = '\0';
+  return (zone[0] && file[0]) ? 1 : 0;
+}
+
 static int open_mpq_archive_locked(void) {
   static const char* base_archives[] = {
     "patch.MPQ", "interface.MPQ", "texture.MPQ", "misc.MPQ",
@@ -1252,15 +1880,19 @@ static void send_asset_error(SOCKET s, const char* message) {
 }
 
 static void handle_asset_manifest_req(SOCKET s) {
-  char json[320];
+  char json[560];
   int ok_tiles_mpq = open_mpq_archive_locked();
   int ok_icons_mpq = open_mpq_icons_archive_locked();
+  int ok_ui_mpq = open_mpq_icons_archive_locked();
+  int ok_minimap_mpq = open_mpq_archive_locked();
   _snprintf(
     json,
     sizeof(json) - 1,
-    "{\"type\":\"asset_manifest\",\"ok\":1,\"proto\":2,\"roots\":[{\"name\":\"worldmap_tiles\",\"available\":%d},{\"name\":\"icons\",\"available\":%d}]}",
+    "{\"type\":\"asset_manifest\",\"ok\":1,\"proto\":2,\"roots\":[{\"name\":\"worldmap_tiles\",\"available\":%d},{\"name\":\"minimap_tiles\",\"available\":%d},{\"name\":\"icons\",\"available\":%d},{\"name\":\"ui_textures\",\"available\":%d}]}",
     ok_tiles_mpq ? 1 : 0,
-    ok_icons_mpq ? 1 : 0
+    ok_minimap_mpq ? 1 : 0,
+    ok_icons_mpq ? 1 : 0,
+    ok_ui_mpq ? 1 : 0
   );
   json[sizeof(json) - 1] = '\0';
   (void)send_asset_json(s, json);
@@ -1380,6 +2012,84 @@ static int handle_asset_get_req_worldmap_tiles(SOCKET s, const char* rel_path) {
   return 1;
 }
 
+static int handle_asset_get_req_minimap_tiles(SOCKET s, const char* rel_path) {
+  char zone[MAX_PATH_BUF];
+  char file[MAX_PATH_BUF];
+  char mpq_rel[MAX_PATH_BUF];
+  const char* mime = "application/octet-stream";
+  unsigned char* raw = NULL;
+  size_t raw_size = 0;
+  unsigned char* out_data = NULL;
+  size_t out_size = 0;
+  char header[512];
+  size_t n;
+
+  if (!split_minimap_rel(rel_path, zone, sizeof(zone), file, sizeof(file))) {
+    return 0;
+  }
+  n = strlen(file);
+  if (n < 5) return 0;
+  if (ends_with_icase(file, ".png")) {
+    file[n - 4] = '.';
+    file[n - 3] = 'b';
+    file[n - 2] = 'l';
+    file[n - 1] = 'p';
+  } else if (!ends_with_icase(file, ".blp")) {
+    if (n + 4 >= sizeof(file)) return 0;
+    file[n++] = '.';
+    file[n++] = 'b';
+    file[n++] = 'l';
+    file[n++] = 'p';
+    file[n] = '\0';
+  }
+
+  _snprintf(mpq_rel, sizeof(mpq_rel) - 1, "Textures\\Minimap\\%s\\%s", zone, file);
+  mpq_rel[sizeof(mpq_rel) - 1] = '\0';
+
+  if (!read_mpq_file_locked(mpq_rel, &raw, &raw_size)) {
+    return 0;
+  }
+  {
+    DWORD now = GetTickCount();
+    if ((now - g_last_minimap_asset_log_ms) > 1000) {
+      char msg[256];
+      _snprintf(msg, sizeof(msg) - 1, "minimap asset hit rel=%s mpq=%s bytes=%lu",
+                rel_path ? rel_path : "-", mpq_rel, (unsigned long)raw_size);
+      msg[sizeof(msg) - 1] = '\0';
+      log_line(msg);
+      g_last_minimap_asset_log_ms = now;
+    }
+  }
+
+  if (ends_with_icase(rel_path, ".png")) {
+    if (!blp_to_png_memory(raw, raw_size, &out_data, &out_size)) {
+      free(raw);
+      return 0;
+    }
+    mime = "image/png";
+    free(raw);
+  } else {
+    out_data = raw;
+    out_size = raw_size;
+  }
+
+  _snprintf(
+    header,
+    sizeof(header) - 1,
+    "{\"type\":\"asset_file\",\"ok\":1,\"root\":\"minimap_tiles\",\"path\":\"%s\",\"mime\":\"%s\",\"size\":%lu}",
+    rel_path,
+    mime,
+    (unsigned long)out_size
+  );
+  header[sizeof(header) - 1] = '\0';
+  if (!send_asset_json(s, header) || !send_all_quick(s, (const char*)out_data, (int)out_size)) {
+    free(out_data);
+    return 0;
+  }
+  free(out_data);
+  return 1;
+}
+
 static int handle_asset_get_req_icons(SOCKET s, const char* rel_path) {
   char rel[MAX_PATH_BUF];
   char base[MAX_PATH_BUF];
@@ -1443,6 +2153,74 @@ static int handle_asset_get_req_icons(SOCKET s, const char* rel_path) {
   return 1;
 }
 
+static int handle_asset_get_req_ui_textures(SOCKET s, const char* rel_path) {
+  char rel[MAX_PATH_BUF];
+  char mpq_rel[MAX_PATH_BUF];
+  unsigned char* raw = NULL;
+  size_t raw_size = 0;
+  unsigned char* out_data = NULL;
+  size_t out_size = 0;
+  char header[512];
+  size_t len = 0;
+
+  if (!rel_path || !rel_path[0]) return 0;
+  if (!safe_rel_path(rel_path)) return 0;
+
+  _snprintf(rel, sizeof(rel) - 1, "%s", rel_path);
+  rel[sizeof(rel) - 1] = '\0';
+  {
+    size_t i;
+    for (i = 0; rel[i]; ++i) {
+      if (rel[i] == '/') rel[i] = '\\';
+    }
+  }
+  if (!rel[0]) return 0;
+
+  if (_strnicmp(rel, "Interface\\", 10) == 0) {
+    _snprintf(mpq_rel, sizeof(mpq_rel) - 1, "%s", rel);
+  } else {
+    _snprintf(mpq_rel, sizeof(mpq_rel) - 1, "Interface\\%s", rel);
+  }
+  mpq_rel[sizeof(mpq_rel) - 1] = '\0';
+
+  len = strlen(mpq_rel);
+  if (len >= 4 && _stricmp(mpq_rel + len - 4, ".png") == 0) {
+    mpq_rel[len - 4] = '.';
+    mpq_rel[len - 3] = 'b';
+    mpq_rel[len - 2] = 'l';
+    mpq_rel[len - 1] = 'p';
+  } else if (!(len >= 4 && _stricmp(mpq_rel + len - 4, ".blp") == 0)) {
+    if (len + 4 >= sizeof(mpq_rel)) return 0;
+    mpq_rel[len++] = '.';
+    mpq_rel[len++] = 'b';
+    mpq_rel[len++] = 'l';
+    mpq_rel[len++] = 'p';
+    mpq_rel[len] = '\0';
+  }
+
+  if (!read_mpq_icon_file_locked(mpq_rel, &raw, &raw_size)) return 0;
+  if (!blp_to_png_memory(raw, raw_size, &out_data, &out_size)) {
+    free(raw);
+    return 0;
+  }
+  free(raw);
+
+  _snprintf(
+    header,
+    sizeof(header) - 1,
+    "{\"type\":\"asset_file\",\"ok\":1,\"root\":\"ui_textures\",\"path\":\"%s\",\"mime\":\"image/png\",\"size\":%lu}",
+    rel_path,
+    (unsigned long)out_size
+  );
+  header[sizeof(header) - 1] = '\0';
+  if (!send_asset_json(s, header) || !send_all_quick(s, (const char*)out_data, (int)out_size)) {
+    free(out_data);
+    return 0;
+  }
+  free(out_data);
+  return 1;
+}
+
 static void handle_asset_list_req(SOCKET s, const char* root, const char* rel_path) {
   if (_stricmp(root, "worldmap_tiles") == 0 || _stricmp(root, "worldmap_png_all") == 0) {
     if (!handle_asset_list_req_worldmap_tiles(s, rel_path)) {
@@ -1454,6 +2232,18 @@ static void handle_asset_list_req(SOCKET s, const char* root, const char* rel_pa
 }
 
 static void handle_asset_get_req(SOCKET s, const char* root, const char* rel_path) {
+  if (_stricmp(root, "minimap_tiles") == 0 || _stricmp(root, "minimap") == 0) {
+    if (!handle_asset_get_req_minimap_tiles(s, rel_path)) {
+      send_asset_error(s, "file not found");
+    }
+    return;
+  }
+  if (_stricmp(root, "ui_textures") == 0 || _stricmp(root, "ui_texture") == 0) {
+    if (!handle_asset_get_req_ui_textures(s, rel_path)) {
+      send_asset_error(s, "file not found");
+    }
+    return;
+  }
   if (_stricmp(root, "icons") == 0 || _stricmp(root, "icon_png") == 0) {
     if (!handle_asset_get_req_icons(s, rel_path)) {
       send_asset_error(s, "file not found");
@@ -1619,6 +2409,7 @@ static void handle_packet_locked(const char* packet, int packet_len, const struc
   char discover_ack[128];
   char ime_ack[128];
   char item_use_ack[160];
+  char hotkey_ack[160];
   char ime_json[MAX_PAYLOAD];
   char item_use_json[192];
   char text_b64[MAX_PAYLOAD];
@@ -1627,11 +2418,15 @@ static void handle_packet_locked(const char* packet, int packet_len, const struc
   int item_use_len;
   int ime_ok = 0;
   int item_use_ok = 0;
+  int hotkey_ok = 0;
   int seq = 0;
   int submit = 0;
   int bag = -1;
   int slot = -1;
   int item_id = 0;
+  int vk = VK_NUMLOCK;
+  DWORD now_hotkey;
+  char msg[192];
   if (!packet || packet_len <= 0 || !from) return;
 
   if (strstr(packet, "\"type\":\"hello\"")) {
@@ -1741,6 +2536,42 @@ static void handle_packet_locked(const char* packet, int packet_len, const struc
     );
     item_use_ack[sizeof(item_use_ack) - 1] = '\0';
     send_json_to_locked(from, item_use_ack, (int)strlen(item_use_ack));
+    return;
+  }
+
+  if (strstr(packet, "\"type\":\"hotkey\"")) {
+    (void)json_get_int(packet, "seq", &seq);
+    if (!json_get_int(packet, "vk", &vk)) {
+      vk = VK_NUMLOCK;
+    }
+    if (vk <= 0 || vk > 255) {
+      vk = VK_NUMLOCK;
+    }
+    hotkey_ok = trigger_hotkey_vk(vk);
+    now_hotkey = GetTickCount();
+    if (!hotkey_ok && (now_hotkey - g_last_hotkey_fail_log_ms) > 1500) {
+      g_last_hotkey_fail_log_ms = now_hotkey;
+      _snprintf(msg, sizeof(msg) - 1, "hotkey failed vk=%d gle=%lu", vk, (unsigned long)GetLastError());
+      msg[sizeof(msg) - 1] = '\0';
+      log_line(msg);
+    }
+    _snprintf(
+      hotkey_ack,
+      sizeof(hotkey_ack) - 1,
+      "{\"type\":\"hotkey_ack\",\"seq\":%d,\"ok\":%d,\"vk\":%d}",
+      seq,
+      hotkey_ok ? 1 : 0,
+      vk
+    );
+    hotkey_ack[sizeof(hotkey_ack) - 1] = '\0';
+    send_json_to_locked(from, hotkey_ack, (int)strlen(hotkey_ack));
+    return;
+  }
+
+  if (strstr(packet, "\"type\":\"gobj_scan_now\"")) {
+    g_last_obj_scan_ms = 0;
+    send_json_to_locked(from, "{\"type\":\"gobj_scan_ack\",\"ok\":1}", 31);
+    return;
   }
 }
 
@@ -1912,6 +2743,42 @@ static void process_network(DWORD now_ms) {
   }
   process_asset_tcp_locked();
   unlock_state();
+}
+
+static void process_gameobject_scan(DWORD now_ms) {
+  char payload[32768];
+  int payload_len = 0;
+  int count = 0;
+  int scanned = 0;
+  int should_scan = 0;
+
+  lock_state();
+  if (g_enabled && g_sock != INVALID_SOCKET && has_active_clients_locked()) {
+    if (now_ms - g_last_obj_scan_ms >= 500) {
+      g_last_obj_scan_ms = now_ms;
+      should_scan = 1;
+    }
+  }
+  unlock_state();
+
+  if (!should_scan) return;
+
+  payload_len = build_gameobject_scan_payload(payload, sizeof(payload), &count, &scanned);
+  if (payload_len <= 0) return;
+
+  lock_state();
+  if (g_enabled && g_sock != INVALID_SOCKET) {
+    send_to_all_locked(payload, payload_len);
+  }
+  unlock_state();
+
+  if ((now_ms - g_last_obj_scan_log_ms) >= 5000) {
+    char msg[192];
+    g_last_obj_scan_log_ms = now_ms;
+    _snprintf(msg, sizeof(msg) - 1, "gobj scan broadcast count=%d scanned=%d", count, scanned);
+    msg[sizeof(msg) - 1] = '\0';
+    log_line(msg);
+  }
 }
 
 static int publish_payload(const char* payload) {
@@ -2132,6 +2999,229 @@ static void register_lua_functions(void) {
   g_lua_registered = 1;
 }
 
+static int install_minimap_chunk_hook(void) {
+  MH_STATUS status;
+  char msg[256];
+#if !(defined(_M_IX86) || defined(__i386__))
+  log_line("minimap hook skipped: only x86 supported");
+  return 0;
+#endif
+  if (g_hook_minimap_installed) return 1;
+  status = MH_CreateHook(
+    (LPVOID)(uintptr_t)WOW_ADDR_MINIMAP_BUILD_PATH,
+    (LPVOID)&hook_minimap_build_path,
+    &g_orig_minimap_build_path
+  );
+  if (status != MH_OK) {
+    _snprintf(msg, sizeof(msg) - 1, "minimap hook skipped: MH_CreateHook %d", (int)status);
+    msg[sizeof(msg) - 1] = '\0';
+    log_line(msg);
+    return 0;
+  }
+  status = MH_EnableHook((LPVOID)(uintptr_t)WOW_ADDR_MINIMAP_BUILD_PATH);
+  if (status != MH_OK) {
+    MH_RemoveHook((LPVOID)(uintptr_t)WOW_ADDR_MINIMAP_BUILD_PATH);
+    _snprintf(msg, sizeof(msg) - 1, "minimap hook skipped: MH_EnableHook %d", (int)status);
+    msg[sizeof(msg) - 1] = '\0';
+    log_line(msg);
+    return 0;
+  }
+  g_hook_minimap_installed = 1;
+  log_line("hook installed via internal MinHook: 0x6DA7B0");
+  return 1;
+}
+
+static void process_minimap_key_broadcast(DWORD now_ms) {
+  char zone[64];
+  char tile[64];
+  char asset[128];
+  char src[256];
+  char payload[640];
+  size_t used = 0;
+  LONG s1;
+  LONG s2;
+  int dirty;
+  int periodic = 0;
+  DWORD ts = 0;
+  int sent = 0;
+
+  if (!g_enabled) return;
+  dirty = (int)InterlockedCompareExchange(&g_minimap_key_dirty, 0, 0);
+  if (!dirty) {
+    if (now_ms - g_last_minimap_emit_ms < MINIMAP_KEY_REANNOUNCE_MS) return;
+    periodic = 1;
+  }
+  if (now_ms - g_last_minimap_emit_ms < 100) return;
+
+  zone[0] = '\0';
+  tile[0] = '\0';
+  asset[0] = '\0';
+  src[0] = '\0';
+
+  for (;;) {
+    s1 = InterlockedCompareExchange(&g_minimap_key_seq, 0, 0);
+    if (s1 & 1) continue;
+    _snprintf(zone, sizeof(zone) - 1, "%s", g_minimap_zone);
+    zone[sizeof(zone) - 1] = '\0';
+    _snprintf(tile, sizeof(tile) - 1, "%s", g_minimap_tile);
+    tile[sizeof(tile) - 1] = '\0';
+    _snprintf(asset, sizeof(asset) - 1, "%s", g_minimap_asset);
+    asset[sizeof(asset) - 1] = '\0';
+    _snprintf(src, sizeof(src) - 1, "%s", g_minimap_src);
+    src[sizeof(src) - 1] = '\0';
+    ts = g_minimap_key_ts;
+    s2 = InterlockedCompareExchange(&g_minimap_key_seq, 0, 0);
+    if (s1 == s2 && !(s2 & 1)) break;
+  }
+
+  if (!zone[0] || !tile[0] || !asset[0]) {
+    if (dirty) InterlockedExchange(&g_minimap_key_dirty, 0);
+    return;
+  }
+
+  if (!json_raw_append(payload, sizeof(payload), &used, "{\"type\":\"minimap_key\",\"ts\":")) return;
+  {
+    char nbuf[64];
+    _snprintf(nbuf, sizeof(nbuf) - 1, "%lu", (unsigned long)ts);
+    nbuf[sizeof(nbuf) - 1] = '\0';
+    if (!json_raw_append(payload, sizeof(payload), &used, nbuf)) return;
+  }
+  if (!json_raw_append(payload, sizeof(payload), &used, ",\"zone\":\"")) return;
+  if (!json_str_append(payload, sizeof(payload), &used, zone)) return;
+  if (!json_raw_append(payload, sizeof(payload), &used, "\",\"tile\":\"")) return;
+  if (!json_str_append(payload, sizeof(payload), &used, tile)) return;
+  if (!json_raw_append(payload, sizeof(payload), &used, "\",\"asset\":\"")) return;
+  if (!json_str_append(payload, sizeof(payload), &used, asset)) return;
+  if (!json_raw_append(payload, sizeof(payload), &used, "\",\"src\":\"")) return;
+  if (!json_str_append(payload, sizeof(payload), &used, src)) return;
+  if (!json_raw_append(payload, sizeof(payload), &used, "\"}")) return;
+
+  lock_state();
+  if (g_sock != INVALID_SOCKET && has_active_clients_locked()) {
+    send_to_all_locked(payload, (int)used);
+    sent = 1;
+  }
+  unlock_state();
+
+  if (sent) {
+    if (dirty) InterlockedExchange(&g_minimap_key_dirty, 0);
+    g_last_minimap_emit_ms = now_ms;
+    if ((now_ms - g_last_minimap_log_ms) > 2000) {
+      char msg[320];
+      _snprintf(msg, sizeof(msg) - 1, "minimap key broadcast%s zone=%s tile=%s asset=%s",
+                periodic ? " periodic" : "", zone, tile, asset);
+      msg[sizeof(msg) - 1] = '\0';
+      log_line(msg);
+      g_last_minimap_log_ms = now_ms;
+    }
+  }
+}
+
+static void process_minimap_state_broadcast(DWORD now_ms) {
+  char zone[64];
+  char tile[64];
+  char asset[128];
+  char src[256];
+  char payload[768];
+  size_t used = 0;
+  float wx = 0.0f;
+  float wy = 0.0f;
+  LONG s1;
+  LONG s2;
+  int sent = 0;
+  DWORD key_ts = 0;
+
+  if (!g_enabled) return;
+  if (now_ms - g_last_minimap_state_emit_ms < MINIMAP_STATE_EMIT_MS) return;
+  if (!read_minimap_center_xy(&wx, &wy)) return;
+
+  zone[0] = '\0';
+  tile[0] = '\0';
+  asset[0] = '\0';
+  src[0] = '\0';
+  for (;;) {
+    s1 = InterlockedCompareExchange(&g_minimap_key_seq, 0, 0);
+    if (s1 & 1) continue;
+    _snprintf(zone, sizeof(zone) - 1, "%s", g_minimap_zone);
+    zone[sizeof(zone) - 1] = '\0';
+    _snprintf(tile, sizeof(tile) - 1, "%s", g_minimap_tile);
+    tile[sizeof(tile) - 1] = '\0';
+    _snprintf(asset, sizeof(asset) - 1, "%s", g_minimap_asset);
+    asset[sizeof(asset) - 1] = '\0';
+    _snprintf(src, sizeof(src) - 1, "%s", g_minimap_src);
+    src[sizeof(src) - 1] = '\0';
+    key_ts = g_minimap_key_ts;
+    s2 = InterlockedCompareExchange(&g_minimap_key_seq, 0, 0);
+    if (s1 == s2 && !(s2 & 1)) break;
+  }
+
+  if (!zone[0]) {
+    _snprintf(zone, sizeof(zone) - 1, "%s", "Azeroth");
+    zone[sizeof(zone) - 1] = '\0';
+  }
+  if (!tile[0]) {
+    int tx = 0;
+    int ty = 0;
+    world_to_minimap_tile(wx, wy, &tx, &ty);
+    _snprintf(tile, sizeof(tile) - 1, "map%d_%d", tx, ty);
+    tile[sizeof(tile) - 1] = '\0';
+  }
+  if (!asset[0]) {
+    _snprintf(asset, sizeof(asset) - 1, "%s_%s.png", zone, tile);
+    asset[sizeof(asset) - 1] = '\0';
+  }
+
+  if (!json_raw_append(payload, sizeof(payload), &used, "{\"type\":\"minimap_state\",\"ts\":")) return;
+  {
+    char nbuf[64];
+    _snprintf(nbuf, sizeof(nbuf) - 1, "%lu", (unsigned long)(key_ts ? key_ts : now_ms));
+    nbuf[sizeof(nbuf) - 1] = '\0';
+    if (!json_raw_append(payload, sizeof(payload), &used, nbuf)) return;
+  }
+  if (!json_raw_append(payload, sizeof(payload), &used, ",\"zone\":\"")) return;
+  if (!json_str_append(payload, sizeof(payload), &used, zone)) return;
+  if (!json_raw_append(payload, sizeof(payload), &used, "\",\"tile\":\"")) return;
+  if (!json_str_append(payload, sizeof(payload), &used, tile)) return;
+  if (!json_raw_append(payload, sizeof(payload), &used, "\",\"asset\":\"")) return;
+  if (!json_str_append(payload, sizeof(payload), &used, asset)) return;
+  if (!json_raw_append(payload, sizeof(payload), &used, "\",\"player_wx\":")) return;
+  {
+    char nbuf[96];
+    _snprintf(nbuf, sizeof(nbuf) - 1, "%.3f", (double)wx);
+    nbuf[sizeof(nbuf) - 1] = '\0';
+    if (!json_raw_append(payload, sizeof(payload), &used, nbuf)) return;
+  }
+  if (!json_raw_append(payload, sizeof(payload), &used, ",\"player_wy\":")) return;
+  {
+    char nbuf[96];
+    _snprintf(nbuf, sizeof(nbuf) - 1, "%.3f", (double)wy);
+    nbuf[sizeof(nbuf) - 1] = '\0';
+    if (!json_raw_append(payload, sizeof(payload), &used, nbuf)) return;
+  }
+  if (!json_raw_append(payload, sizeof(payload), &used, ",\"src\":\"")) return;
+  if (!json_str_append(payload, sizeof(payload), &used, src)) return;
+  if (!json_raw_append(payload, sizeof(payload), &used, "\"}")) return;
+
+  lock_state();
+  if (g_sock != INVALID_SOCKET && has_active_clients_locked()) {
+    send_to_all_locked(payload, (int)used);
+    sent = 1;
+  }
+  unlock_state();
+
+  if (sent) {
+    g_last_minimap_state_emit_ms = now_ms;
+    if ((now_ms - g_last_minimap_state_log_ms) > 2000) {
+      char msg[320];
+      _snprintf(msg, sizeof(msg) - 1, "minimap state zone=%s tile=%s asset=%s wx=%.1f wy=%.1f",
+        zone, tile, asset, (double)wx, (double)wy);
+      msg[sizeof(msg) - 1] = '\0';
+      log_line(msg);
+      g_last_minimap_state_log_ms = now_ms;
+    }
+  }
+}
+
 static int install_hook_minhook(void) {
   MH_STATUS status;
   char msg[256];
@@ -2190,10 +3280,16 @@ static int install_hook_minhook(void) {
     }
   }
 
-  return primary_ok ? 1 : (g_hook_reload_installed ? 1 : 0);
+  (void)install_minimap_chunk_hook();
+
+  return primary_ok ? 1 : (g_hook_reload_installed ? 1 : g_hook_minimap_installed);
 }
 
 static void uninstall_hook_minhook(void) {
+  if (g_hook_minimap_installed) {
+    MH_DisableHook((LPVOID)(uintptr_t)WOW_ADDR_MINIMAP_BUILD_PATH);
+    MH_RemoveHook((LPVOID)(uintptr_t)WOW_ADDR_MINIMAP_BUILD_PATH);
+  }
   if (g_hook_reload_installed) {
     MH_DisableHook((LPVOID)(uintptr_t)WOW_ADDR_BOOTSTRAP_RELOAD);
     MH_RemoveHook((LPVOID)(uintptr_t)WOW_ADDR_BOOTSTRAP_RELOAD);
@@ -2207,9 +3303,11 @@ static void uninstall_hook_minhook(void) {
   }
   g_orig_bootstrap_init = NULL;
   g_orig_bootstrap_reload = NULL;
+  g_orig_minimap_build_path = NULL;
   g_lua_registered = 0;
   g_hook_installed = 0;
   g_hook_reload_installed = 0;
+  g_hook_minimap_installed = 0;
 }
 
 static void __cdecl hook_bootstrap_init(void) {
@@ -2243,6 +3341,9 @@ static DWORD WINAPI worker_thread(LPVOID unused) {
     DWORD now = GetTickCount();
 
     process_network(now);
+    process_gameobject_scan(now);
+    process_minimap_state_broadcast(now);
+    process_minimap_key_broadcast(now);
 
     if (now - g_last_prune_ms >= 1000) {
       g_last_prune_ms = now;
